@@ -114,6 +114,11 @@ h1,h2,h3{text-wrap:balance;margin:0;line-height:1.35}
 .envrow b{display:block;font-size:14.5px}
 .envrow div span{font-size:13.5px;color:var(--muted)}
 
+/* ---------- 이어 풀기 ---------- */
+.card.resume{border-color:var(--accent);background:color-mix(in srgb,var(--accent-soft) 55%,var(--surface))}
+.nav button.has-play{position:relative}
+.nav button.has-play::after{content:"";position:absolute;top:5px;right:5px;width:8px;height:8px;border-radius:50%;background:var(--accent);box-shadow:0 0 0 2px var(--surface)}
+
 /* ---------- 자료 만들기 ---------- */
 .tplgrid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
 .tplgrid .step{padding:12px 14px}
@@ -1132,6 +1137,7 @@ async function buildContext(mats,budget){
   return out.join("\n\n");
 }
 async function generateQuiz(ids,st){
+  if(!await confirmReplacePlay())return;
   const mats=ids.map(getMat).filter(Boolean),multi=mats.length>1;
   const ctl=new AbortController();
   const bx=busyBox(`${st.count}문제 출제 중… (30초~2분)`);
@@ -1177,12 +1183,8 @@ let timerIv=null;
 function startQuiz(quiz,mode="practice",minutes=0,opts={}){
   clearInterval(timerIv);
   S.play={quiz,mode,idx:0,answers:[],results:[],startedAt:Date.now(),limit:minutes?minutes*60:0,wrongRetest:!!opts.wrongRetest};
-  S.view="play";render();window.scrollTo(0,0);
-  if(S.play.limit)timerIv=setInterval(()=>{
-    const P=S.play;if(!P||S.view!=="play"){clearInterval(timerIv);return;}
-    const left=P.limit-Math.floor((Date.now()-P.startedAt)/1000);
-    const el=$("#timer");if(el){el.textContent=fmtSec(Math.max(0,left));el.classList.toggle("low",left<60);}
-    if(left<=0){clearInterval(timerIv);toast("시간이 끝났어요. 채점할게요.");submitExam(true);}},1000);
+  S.view="play";try{location.hash="play";}catch(e){}
+  render();window.scrollTo(0,0);savePlay();startTimer();
 }
 const normAns=s=>String(s||"").toLowerCase().replace(/[\s.,·\-_()[\]{}'"“”‘’~!?]/g,"");
 function localGrade(q,a){
@@ -1242,7 +1244,7 @@ async function finishQuiz(){
   const P=S.play;if(!P)return;
   clearInterval(timerIv);
   P.quiz.questions.forEach((q,i)=>{if(!P.results[i])P.results[i]=localGrade(q,P.answers[i])||{correct:false,feedback:"채점되지 않음"};});
-  S.result={play:P};S.play=null;S.view="result";
+  S.result={play:P};S.play=null;clearSavedPlay();S.view="result";
   await finalizeResult(false);window.scrollTo(0,0);
 }
 async function finalizeResult(isOverride){
@@ -1281,7 +1283,8 @@ function override(i){
   if(S.view==="result")finalizeResult(true);else render();
 }
 /* ---------- 오답노트 ---------- */
-function retestWrong(ids){
+async function retestWrong(ids){
+  if(!await confirmReplacePlay())return;
   const items=ids?S.wrong.filter(w=>ids.includes(w.id)):S.wrong;
   if(!items.length){toast("다시 풀 문제가 없어요");return;}
   startQuiz({id:"wrong",title:"오답 다시 풀기",titles:[],materialIds:[],questions:shuffle(items.map(w=>Object.assign({},w.q,{sources:[]})))},
@@ -1289,6 +1292,7 @@ function retestWrong(ids){
 }
 async function similarFromWrong(){
   if(!S.wrong.length)return;
+  if(!await confirmReplacePlay())return;
   const items=S.wrong.slice(0,15);
   const ctl=new AbortController();
   const bx=busyBox("틀린 개념으로 비슷한 문제 만드는 중…");bx.onCancel(()=>ctl.abort());
@@ -1326,7 +1330,7 @@ function chooseMode(id){
     let t=0;
     $$("#tSeg button",w).forEach(b=>b.onclick=()=>{t=+b.dataset.v;$$("#tSeg button",w).forEach(x=>x.setAttribute("aria-pressed",String(x===b)));});
     w.querySelector("[data-x]").onclick=close;
-    $$("[data-m]",w).forEach(b=>b.onclick=()=>{close();startQuiz(quiz,b.dataset.m,b.dataset.m==="exam"?t:0);});
+    $$("[data-m]",w).forEach(b=>b.onclick=async()=>{close();if(!await confirmReplacePlay())return;startQuiz(quiz,b.dataset.m,b.dataset.m==="exam"?t:0);});
   });
 }
 function quizCsv(quiz){
@@ -2041,12 +2045,114 @@ async function importBackupZip(file){
   toast(`백업에서 자료 ${r.n}건${r.nf?`과 원본 ${r.nf}개`:""}를 가져왔어요`,5000);render();
 }
 
+/* ===================== 풀던 퀴즈 이어 풀기 ===================== */
+/* 답을 고를 때마다 진행 상황을 이 브라우저(localStorage)에 저장합니다.
+   새로고침하거나 창을 닫았다 열어도, 사이트 안에서 다른 탭에 다녀와도 이어서 풀 수 있어요.
+   제한 시간은 퀴즈 화면을 떠나 있는 동안 멈춥니다. */
+const PLAY_KEY="study:play";
+const answered=x=>x!=null&&x!=="";
+function playSnapshot(P){
+  const end=P.pausedAt||Date.now();
+  return {v:1,quiz:P.quiz,mode:P.mode,idx:P.idx,answers:P.answers,
+    results:(P.results||[]).map(r=>r&&!r.pending?r:null),
+    usedSec:Math.max(0,Math.floor((end-P.startedAt)/1000)),
+    limit:P.limit||0,wrongRetest:!!P.wrongRetest,savedAt:Date.now()};
+}
+function savePlay(){if(!S.play)return;try{localStorage.setItem(PLAY_KEY,JSON.stringify(playSnapshot(S.play)));}catch(e){}}
+let savePlayT=null;
+function savePlaySoon(){clearTimeout(savePlayT);savePlayT=setTimeout(savePlay,400);}
+function clearSavedPlay(){clearTimeout(savePlayT);try{localStorage.removeItem(PLAY_KEY);}catch(e){}}
+function loadSavedPlay(){
+  try{
+    const o=JSON.parse(localStorage.getItem(PLAY_KEY)||"null");
+    if(!o||!o.quiz||!Array.isArray(o.quiz.questions)||!o.quiz.questions.length)return null;
+    if(Date.now()-(o.savedAt||0)>30*DAY){clearSavedPlay();return null;}
+    return o;
+  }catch(e){return null;}
+}
+function restorePlay(o){
+  const n=o.quiz.questions.length;
+  S.play={quiz:o.quiz,mode:o.mode==="exam"?"exam":"practice",idx:clamp(+o.idx||0,0,n-1),
+    answers:Array.isArray(o.answers)?o.answers.slice(0,n):[],
+    results:Array.isArray(o.results)?o.results.slice(0,n).map(r=>r||undefined):[],
+    startedAt:Date.now()-(+o.usedSec||0)*1000,pausedAt:Date.now(),
+    limit:+o.limit||0,wrongRetest:!!o.wrongRetest};
+  return S.play;
+}
+/* 시계: 퀴즈 화면을 떠나 있거나 브라우저 탭이 가려지면 멈춥니다 */
+function startTimer(){
+  clearInterval(timerIv);const P=S.play;if(!P||!P.limit||S.view!=="play"||P.pausedAt)return;
+  const tick=()=>{
+    const Q=S.play;if(!Q||S.view!=="play"||Q.pausedAt){clearInterval(timerIv);return;}
+    const left=Q.limit-Math.floor((Date.now()-Q.startedAt)/1000);
+    const el=$("#timer");if(el){el.textContent=fmtSec(Math.max(0,left));el.classList.toggle("low",left<60);}
+    if(left<=0){clearInterval(timerIv);toast("시간이 끝났어요. 채점할게요.");submitExam(true);}};
+  timerIv=setInterval(tick,1000);tick();
+}
+function pauseClock(){const P=S.play;if(!P)return;if(!P.pausedAt)P.pausedAt=Date.now();clearInterval(timerIv);savePlay();}
+function resumeClock(){const P=S.play;if(!P)return;if(P.pausedAt){P.startedAt+=Date.now()-P.pausedAt;delete P.pausedAt;}startTimer();savePlay();}
+function playProgress(P){
+  const n=P.quiz.questions.length,done=P.answers.filter(answered).length;
+  const left=P.limit?Math.max(0,P.limit-Math.floor(((P.pausedAt||Date.now())-P.startedAt)/1000)):null;
+  return {n,done,left};
+}
+/* 지금까지 푼 것만 채점하고 끝내기 (그만하기와 같은 동작) */
+async function endPlayEarly(){
+  const P=S.play;if(!P)return;
+  if(P.answers.some(answered)){
+    delete P.pausedAt;
+    P.quiz=Object.assign({},P.quiz,{questions:P.quiz.questions.slice(0,Math.max(P.answers.length,P.idx+1))});
+    return submitExam(true);}
+  dropPlay();go("quiz");
+}
+function dropPlay(){clearInterval(timerIv);S.play=null;clearSavedPlay();}
+/* 새 퀴즈를 시작하기 전에, 풀던 것이 있으면 물어봅니다 */
+async function confirmReplacePlay(){
+  const P=S.play;if(!P||!P.answers.some(answered))return true;
+  const g=playProgress(P);
+  const ok=await confirmBox(`풀던 퀴즈 「${P.quiz.title}」(${g.done}/${g.n}문제 답함)가 있어요. 버리고 새로 시작할까요?`,"버리고 새로 시작",false);
+  if(ok)dropPlay();
+  return ok;
+}
+function resumeBannerHtml(){
+  const P=S.play;if(!P||S.view==="play")return "";
+  const g=playProgress(P);
+  return `<section class="card resume"><div class="pad">
+    <div class="row between">
+      <div class="vstack" style="gap:4px;min-width:0">
+        <span class="cap">풀던 퀴즈</span>
+        <b style="font-size:17px;overflow-wrap:anywhere">${esc(P.quiz.title)}</b>
+        <span class="small muted">${g.done}/${g.n}문제 답함 · ${P.idx+1}번에서 멈춤 · ${P.mode==="exam"?"시험":"연습"}${g.left!=null?` · 남은 시간 <b class="mono">${fmtSec(g.left)}</b> (멈춰 있어요)`:""}</span>
+      </div>
+      <div class="row">
+        <button class="btn primary big" type="button" data-resume>이어서 풀기</button>
+      </div>
+    </div>
+    <div class="row">
+      ${g.done?`<button class="btn sm" type="button" data-resume-end>여기까지 채점하기</button>`:""}
+      <button class="btn sm ghost danger" type="button" data-resume-drop>버리기</button>
+    </div>
+  </div></section>`;
+}
+function wireResumeBanner(host){
+  const r=$("[data-resume]",host);if(r)r.onclick=()=>go("play");
+  const e=$("[data-resume-end]",host);if(e)e.onclick=async()=>{
+    if(!await confirmBox("지금까지 답한 문제만 채점할까요?","채점하기",false))return;endPlayEarly();};
+  const d=$("[data-resume-drop]",host);if(d)d.onclick=async()=>{
+    if(!await confirmBox("풀던 퀴즈를 버릴까요? 답한 내용은 채점되지 않고 사라져요.","버리기"))return;
+    dropPlay();render();toast("풀던 퀴즈를 버렸어요");};
+}
+
 /* ===================== 그리기 ===================== */
 const VIEWS=["home","lib","mat","make","quiz","play","result","wrong","cards","hub"];
 function go(v,noRender){
   if(!VIEWS.includes(v))v="home";
-  if(S.view==="play"&&v!=="play"&&S.play){ /* 풀던 퀴즈는 유지하되 화면만 이동 */ }
+  if(v==="play"&&!S.play)v="quiz";
+  const leaving=S.view==="play"&&v!=="play";
   S.view=v;
+  /* 퀴즈 화면을 떠나면 시계를 멈추고 진행 상황을 저장, 돌아오면 이어서 */
+  if(leaving)pauseClock();
+  if(v==="play")resumeClock();
   try{location.hash=v;}catch(e){}
   if(!noRender)render();
   window.scrollTo(0,0);
@@ -2069,6 +2175,7 @@ function render(){
   $$("#nav button").forEach(b=>b.setAttribute("aria-current",String(b.dataset.go===S.view||(S.view==="mat"&&b.dataset.go==="lib")||((S.view==="play"||S.view==="result")&&b.dataset.go==="quiz"))));
   $("#navLib").textContent=S.mats.length||"";
   $("#navQuiz").textContent=S.quizzes.length||"";
+  const nq=$('#nav [data-go="quiz"]');if(nq)nq.classList.toggle("has-play",!!S.play&&S.view!=="play");
   $("#navWrong").textContent=S.wrong.length||"";
   const due=dueCards().length;$("#navCards").textContent=due||"";
   $("#navMake").textContent=S.docs.length||"";
@@ -2099,6 +2206,7 @@ function renderHome(){
     gemini:"설정에 넣은 Google AI 키로 실행해요.",
     manual:"자동 연결이 없어요. 질문을 복사해 Claude에 붙여넣고, 답을 되돌려 붙이는 방식으로 쓸 수 있어요. 설정에서 API 키를 넣으면 자동으로 돌아가요."}[AI.kind];
   $("#v-home").innerHTML=`<div class="page">
+    ${resumeBannerHtml()}
     <section class="hero">
       <div>
         <h2>전공 수업, 자료에서 시험까지 한 자리에서</h2>
@@ -2147,6 +2255,7 @@ function renderHome(){
     </div></section>`:""}
   </div>`;
   $$("[data-go2]",$("#v-home")).forEach(b=>b.onclick=()=>go(b.dataset.go2));
+  wireResumeBanner($("#v-home"));
 }
 
 /* ---------- 자료함 ---------- */
@@ -2379,7 +2488,7 @@ async function matAct(m,act){
 /* ---------- 퀴즈 목록 ---------- */
 function renderQuiz(){
   const best=id=>{const a=S.atts.filter(x=>x.quizId===id);return a.length?Math.max(...a.map(x=>Math.round(x.score/Math.max(1,x.total)*100))):null;};
-  $("#quizPage").innerHTML=`
+  $("#quizPage").innerHTML=`${resumeBannerHtml()}
     <section class="card"><div class="pad">
       <div class="row between"><span class="cap">퀴즈</span>
         <div class="row">
@@ -2410,6 +2519,7 @@ function renderQuiz(){
     :`<div class="drop"><h2>아직 만든 퀴즈가 없어요</h2>
       <p>자료함에서 공부할 자료를 고르고 <b>퀴즈 만들기</b>를 누르면, 문제 수·유형·난이도를 정해 시험 문제를 만들어요.</p>
       <button class="btn primary" type="button" data-new>자료 고르고 퀴즈 만들기</button></div>`}`;
+  wireResumeBanner($("#quizPage"));
   $$("[data-new]","#quizPage").forEach(b=>b.onclick=()=>{
     if(!S.mats.length){toast("먼저 자료를 올려 주세요");return go("lib");}
     if(S.sel.size)return openQuizSetup([...S.sel]);
@@ -2481,7 +2591,7 @@ function renderPlay(){
     if(shown)return;
     const v=b.dataset.ans;P.answers[i]=q.type==="mcq"?+v:v;render();});
   const inp=$("#ansIn");
-  if(inp){inp.oninput=()=>{P.answers[i]=inp.value;};
+  if(inp){inp.oninput=()=>{P.answers[i]=inp.value;savePlaySoon();};
     inp.onkeydown=e=>{if(e.key==="Enter"&&(q.type==="short"||e.ctrlKey||e.metaKey)){e.preventDefault();
       if(P.mode==="practice"&&!shown)checkCurrent();else nextQ();}};}
   const ck=$("[data-check]","#playPage");if(ck)ck.onclick=checkCurrent;
@@ -2490,12 +2600,9 @@ function renderPlay(){
   $$("[data-jump]","#playPage").forEach(b=>b.onclick=()=>{const k=+b.dataset.jump;if(k<0||k>=Q.length)return;P.idx=k;render();window.scrollTo(0,0);});
   const ov=$("[data-ov]","#playPage");if(ov)ov.onclick=()=>override(i);
   $("[data-quit]","#playPage").onclick=async()=>{
-    if(!await confirmBox("퀴즈를 그만할까요? 지금까지 푼 것만 채점돼요.","그만하기",false))return;
-    if(P.answers.some(x=>x!=null&&x!=="")){
-      P.quiz=Object.assign({},P.quiz,{questions:P.quiz.questions.slice(0,Math.max(P.answers.length,P.idx+1))});
-      if(P.mode==="exam")return submitExam(true);
-      return finishQuiz();}
-    clearInterval(timerIv);S.play=null;go("quiz");};
+    if(!await confirmBox("퀴즈를 그만할까요? 지금까지 푼 것만 채점돼요. 나중에 이어 풀려면 그냥 다른 탭으로 가도 돼요.","그만하기",false))return;
+    endPlayEarly();};
+  savePlay();
 }
 
 /* ---------- 결과 ---------- */
@@ -2902,7 +3009,11 @@ function wire(){
     else if(e.key==="Enter"){const r=S.play.results[S.play.idx];
       if(S.play.mode==="practice"&&!(r&&!r.pending))checkCurrent();else nextQ();}});
   window.addEventListener("hashchange",()=>{const v=location.hash.slice(1);if(v&&VIEWS.includes(v)&&v!==S.view)go(v);});
-  window.addEventListener("beforeunload",e=>{if(S.play&&S.play.answers.some(x=>x!=null&&x!=="")){e.preventDefault();e.returnValue="";}});
+  /* 진행 상황은 계속 저장되니, 떠날 때 붙잡지 않고 저장만 확실히 합니다 */
+  window.addEventListener("pagehide",()=>{if(S.play)savePlay();});
+  document.addEventListener("visibilitychange",()=>{
+    if(!S.play||S.view!=="play")return;
+    if(document.visibilityState==="hidden")pauseClock();else resumeClock();});
 }
 async function loadAll(){
   try{
@@ -2922,6 +3033,10 @@ function syncTopH(){const t=$(".top");if(t)document.documentElement.style.setPro
   syncTopH();
   window.addEventListener("resize",syncTopH);
   try{new ResizeObserver(syncTopH).observe($(".top"));}catch(e){}
+  /* 새로고침 전에 풀던 퀴즈가 있으면 되살리고, 퀴즈 화면이었으면 바로 이어서 */
+  const saved=loadSavedPlay();
+  if(saved){restorePlay(saved);
+    if(location.hash.slice(1)==="play"){const g=playProgress(S.play);setTimeout(()=>toast(`풀던 퀴즈를 이어서 풀어요 · ${g.done}/${g.n}문제 답함`,3600),300);}}
   go(location.hash.slice(1)||"home",true);
   render();
   if(ENV.embedded){
